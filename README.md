@@ -1,0 +1,87 @@
+# TDU1 to Blender
+
+Blender add-on that imports **Test Drive Unlimited (2006)** cars directly
+from the game's `.bnk` banks: geometry, the full game hierarchy, materials
+with their real game values, and textures.  The material values can be
+edited in a simple panel and written back to the game format byte for byte;
+a full exporter is the next step.
+
+Works with **Blender 4.0+** (tested with 4.5 LTS and 5.3).
+
+## Install
+
+1. Download `io_import_tdu` as a zip (or zip the `io_import_tdu` folder).
+2. Blender › Edit › Preferences › Add-ons › Install from Disk › select the zip.
+3. Enable "Test Drive Unlimited vehicle importer".
+4. In the add-on preferences set **Common bank** to your `Common_car.bnk`
+   (shared textures: cubemaps, lights, plates, LOD, brake discs …).
+
+## Import
+
+File › Import › **Test Drive Unlimited (.bnk, .3dg)**
+
+- Opens a `.bnk` directly, or the loose `.3DG` / `.3DD` / `.2DM` files with
+  `.2db` textures in a `maps` subfolder.
+- Options: materials, textures (2DB → DDS), pack textures, stored normals,
+  extra texture folder, strings file (full names for folded long names),
+  scale, common bank override, world environment (game cubemap).
+
+## What you get
+
+- **Game hierarchy** exactly as in the file (`SCENE01 > D_CAR > BODY_HR …`),
+  all dummies included (the game needs every one of them).
+- **Display groups** in the sidebar (N › TDU › TDU Car): Exterior (HQ),
+  Interior, Wheels, LOD exterior, LOD wheels, Shadow, Flares & effects.
+- **Check hierarchy / Restore missing**: finds missing dummies or broken
+  parents before they crash the game, and restores dummies from the stored
+  game data.
+- **Game normals** applied as custom normals (exact), smooth normals for
+  parts the game shades with object-space normal maps.
+- **TDU Material panel** (Material tab and N › TDU): shader type, colours,
+  specular power, textures per slot with wrap modes, reflection source and
+  intensity, transparency mode, paint flag; raw values under Advanced.
+  The node tree is a generated preview inside one group node.
+- **Lights** (N › TDU › TDU Lights): headlights, brake and reverse switches
+  driven by the glow mask, with TDU's name rules (LGT_FL/FR vs LGT_RL/RR).
+- **Cubemap reflections** from the common bank, and the game environment as
+  World on request.
+
+## Documentation
+
+- [docs/formats.md](docs/formats.md): all file formats, byte by byte
+  (`.bnk`, `.3DG`, `.3DD`, `.2DM`, `.2DB`), with what is confirmed and what
+  is still a guess.
+- [docs/game-behaviour.md](docs/game-behaviour.md): game rules (lights,
+  paint/liveries, reflections, required dummies) and the legacy ZModeler
+  filter conventions.
+
+## Tests
+
+Game files are not part of this repository.  Put `CLK_55.bnk` and
+`Common_car.bnk` (and any other banks to smoke-test) in a folder, then:
+
+```
+TDU_TEST_DATA=/path/to/folder python tests/test_formats.py
+TDU_TEST_DATA=/path/to/folder blender --background --factory-startup --python tests/test_blender.py
+```
+
+## Roadmap
+
+- Exporter: write `.3DG` / `.3DD` / `.2DM` / `.2DB` and rebuild the `.bnk`
+  (material write-back already round-trips byte for byte).
+- Shader type switching (needs record rebuilding, part of the exporter).
+- Rims and tyres from rim banks / the common tyre library on the
+  `D_RIM_*` / `D_TIRE_*` mounts.
+- Decode the remaining unknown fields (some render-state bytes, shader
+  flags, parameters 0x7B / 0x7C / 0x82–0x84).
+
+## Credits
+
+Formats reverse-engineered from the ZModeler 2.2.6 TDU filter and game
+files by Maxim (TDUZoqqer) with Claude.  Game rules from years of TDU
+modding experience.  Test Drive Unlimited is © Atari / Eden Games; no game
+files are included.
+
+## License
+
+GPL-3.0-or-later (see [LICENSE](LICENSE)), as usual for Blender add-ons.
