@@ -15,9 +15,6 @@ The light function is decided by the **material name**:
 | `LGT_RL`, `LGT_RR` (+`1`) | R brake, G reverse (B = turn signal, unused by the game) |
 | anything else | no light function (does not light up, or stays on) |
 
-- `TEXLIGHT` slot: lit-state texture (e.g. `LGT_RON`), `DETAIL`: off state
-  (`LGT_ROF`).
-- `GLOSSLIGHT` slot: glow mask (e.g. `LGT_R_G` red/green, `LGT_FG` blue).
 
 ## Paint and liveries
 
