@@ -13,6 +13,7 @@ All pointers inside the files are absolute file offsets (patched through
 the REAL relocation table by the game; we can use them as they are).
 """
 
+import math
 import struct
 import os
 
@@ -94,6 +95,18 @@ STIRRUP BRAKE RIM TIRE WHEEL DS CA FA HBK REFLECTION GLOSSLIGHT TEXLIGHT
 DETAIL DETAIL2 NORMAL COLOR GLOSS SHADOW PAINT MATERIAL NOISE CUBEMAP LIGHT
 GLASS BLACK SILVER CHROME LOGO MIRROR HOOD TRUNK SPOILER BUMPER GRILL
 ENGINE DASH PEDAL SHIFT MIRR ANTENNA ROOF CAGE
+ALCANTARA BADGE BADGES BACK CARPET RIGHT LEFT PLASTIC METAL LEATHER STITCH
+STITCHED SEATMESH MESH MAT DASHBOARD GAUGE GAUGES NEEDLE NEEDLES SPEED RPM AMG
+VIEW EXT EXTERIOR INTERIOR WINDOW WINDOWS SCREEN NAVI GPS SPEAKER SPEAKERS
+HANDLE HANDLES BUTTON BUTTONS CONSOLE CENTER CENTRE HEADLINER PILLAR SUN VISOR
+SUNVISOR BELT BELTS BUCKLE CLOTH FABRIC SUEDE CARBON ALU ALUMINIUM ALUMINUM WOOD
+RUBBER GREY GRAY WHITE DARK COVER PANEL PANELS TRIM STEERING KNOB PAD PADS AIR
+VENT VENTS CLIMATE CONTROL TOP FRONT REAR DETAILS DIFFUSE SPEC OPAQUE TRANSP
+ALPHA NOREC CAST LIT ON OFF ND HUD GLOVE BOX ARM ARMREST REST NET CARGO CARGONET
+FLOOR SILL KICK STRIP INNER OUTER UPPER LOWER MID MIDDLE SIDE SIDES DECO INSERT
+INSERTS FRAME CHROMED MATT MATTE GLOSSY SHINY CLEAR TINT TINTED DIGIT DIGITAL
+SATELLITE MAP SATELLITEMAP ROOFLINER LINER MIRROR_I GLASS_I ICON ICONS LABEL
+LABELS TEXT CLOCK DIAL DIALS RING RINGS BEZEL VELOUR TEXTILE CHR BLK SLV
 '''.split())
 
 
@@ -133,11 +146,15 @@ class NameResolver:
 
     def __init__(self, known=()):
         self.exact = {}
+        self._known_plain = set()
+        self._tok = None
         for w in list(_VOCAB) + list(known):
             self.add(w)
 
     def add(self, full):
         full = full.upper()
+        self._known_plain.add(full)
+        self._tok = None
         if len(full) > 8:
             self.exact.setdefault(fold_name(full), full)
 
@@ -158,6 +175,28 @@ class NameResolver:
         return sum(len(p) for p in parts if p in _VOCAB)
 
     def __call__(self, raw):
+        raw = bytes(raw)
+        cache = self.__dict__.setdefault('_cache', {})
+        if raw in cache:
+            return cache[raw]
+        try:
+            name = self._resolve(raw)
+        except Exception:                  # a name must never break an import
+            name = self._fallback(raw)
+        # unresolved names ('#' for unknown bytes) of different raw names can
+        # come out identical (interiors: many '########'); they must stay
+        # distinct, objects and geometries are matched by name
+        if '#' in name:
+            taken = self.__dict__.setdefault('_unresolved', {})
+            base, n = name, 1
+            while taken.get(name, raw) != raw:
+                n += 1
+                name = '%s~%d' % (base, n)
+            taken[name] = raw
+        cache[raw] = name
+        return name
+
+    def _resolve_safe(self, raw):
         try:
             return self._resolve(bytes(raw))
         except Exception:                  # a name must never break an import
@@ -173,9 +212,17 @@ class NameResolver:
         # plain readable names (any printable ASCII, also lower case / spaces
         # as written by ZModeler) are used as they are; folded names have
         # bytes >= 0x80 where characters were added together
-        if all(32 <= c < 127 for c in raw):
+        if all(c in _VALID for c in raw):
             return raw.decode('latin1')
         hit = self.exact.get(raw.ljust(8, b'\0')[:8])
+        if hit:
+            return hit
+        if all(32 <= c < 127 for c in raw):
+            # printable but with lower case / symbols: either a ZModeler name
+            # (paint_1, Wheel Fl) or a double-folded name whose sums happen to
+            # be printable.  Only a full solution replaces the plain text.
+            solved = self._solve(raw.ljust(8, b'\0')[:8])
+            return solved or raw.decode('latin1')
         if hit:
             return hit
         best, best_sc = None, None
@@ -192,7 +239,146 @@ class NameResolver:
                     best, best_sc = cand, sc
         if best is not None:
             return best
+        solved = self._solve(raw.ljust(8, b'\0')[:8])
+        if solved:
+            return solved
         return self._fallback(raw)
+
+    # ---- general solver for folded names ---------------------------------
+    def _tokens(self):
+        if getattr(self, '_tok', None) is None:
+            words = set(_VOCAB)
+            for full in self.exact.values():
+                words.update(t for t in full.replace('-', '_').split('_') if t)
+                words.add(full)
+            for w in list(self._known_plain):
+                words.update(t for t in w.split('_') if t)
+            words = {w for w in words if w and all(c in _VALID for c in w.encode('latin1'))}
+            self._tok = sorted(words, key=len, reverse=True)
+            self._tokset = set(self._tok)
+        return self._tok
+
+    def _segment(self, s):
+        """Score a split of s into vocabulary words.  Words of 1-2 letters
+        and digit runs must stand alone (between '_' or at the ends), so
+        fragment soup like 'SPRGLRDAB...' is rejected.  None = no split."""
+        if not s or s[0] in '_-' or s[-1] in '_-' or '__' in s:
+            return None
+        score = 0
+        for part in s.split('_'):
+            if not part:
+                return None
+            if part.isdigit() or (len(part) <= 2 and part in self._tokset):
+                score += 1
+                continue
+            # long part: concatenation of words of >= 3 letters (+ trailing digits)
+            core = part.rstrip('0123456789')
+            n = len(core)
+            best = [None] * (n + 1)
+            best[0] = 0
+            for i in range(n):
+                if best[i] is None:
+                    continue
+                for w in self._tok:
+                    if len(w) >= 3 and core.startswith(w, i):
+                        sc = best[i] + len(w) * len(w)
+                        if best[i + len(w)] is None or sc > best[i + len(w)]:
+                            best[i + len(w)] = sc
+            if not n or best[n] is None:
+                return None
+            score += best[n]
+        return score
+
+    def _solve(self, raw, budget=60000, time_limit=0.25):
+        """Search names of 9..24 characters whose fold equals raw.
+        Single fold (<= 16 chars): the tail is determined by the head.
+        Double / triple fold: depth-first with column checks."""
+        self._tokens()
+        alpha = [c for c in _VALID]
+        results = []
+        # single fold: positions k..7 are visible, head (0..k-1) + tail
+        for k in range(1, 9):
+            fixed = raw[k:8]
+            if not all(c in _VALID for c in fixed):
+                continue
+            heads = self._heads(k, raw)
+            for head in heads:
+                tail = bytes((raw[i] - head[i]) & 255 for i in range(k))
+                if not all(c in _VALID for c in tail):
+                    continue
+                cand = (head + fixed + tail).decode('latin1')
+                sc = self._segment(cand)
+                if sc:
+                    results.append((sc, -len(cand), cand))
+        if results:
+            return max(results)[2]
+        # double / triple fold (bounded: give up after time_limit seconds)
+        import time
+        t_end = time.monotonic() + time_limit
+        cnt = [0]
+        best = [None]
+
+        def dfs(sbuf, L):
+            if cnt[0] > budget or time.monotonic() > t_end:
+                return
+            cnt[0] += 1
+            p = len(sbuf)
+            if p == L:
+                sc = self._segment(sbuf.decode('latin1'))
+                if sc and (best[0] is None or sc > best[0][0]):
+                    best[0] = (sc, sbuf.decode('latin1'))
+                return
+            for w in self._tok:
+                wb = w.encode('latin1')
+                for piece in (wb, b'_' + wb) if p else (wb,):
+                    if p + len(piece) > L:
+                        continue
+                    nb = sbuf + piece
+                    if self._columns_ok(nb, L, raw):
+                        dfs(nb, L)
+            if p and p < L:
+                j = 0
+                for dch in b'0123456789':
+                    nb = sbuf + bytes([dch])
+                    if self._columns_ok(nb, L, raw):
+                        dfs(nb, L)
+        for L in range(17, 25):
+            cnt[0] = 0
+            dfs(b'', L)
+            if best[0]:
+                return best[0][1]
+        return None
+
+    @staticmethod
+    def _columns_ok(sbuf, L, raw):
+        """Check every byte column whose characters are all placed."""
+        p = len(sbuf)
+        for i in range(8):
+            last = i + ((L - 1 - i) // 8) * 8
+            if last < p and last >= p - 24:
+                if sum(sbuf[j] for j in range(i, L, 8)) & 255 != raw[i]:
+                    return False
+        return True
+
+    def _heads(self, k, raw):
+        """Candidate first-k characters: prefixes of vocabulary words /
+        word pairs (cached per k)."""
+        cache = self.__dict__.setdefault('_head_cache', {})
+        if k in cache and cache[k][0] is self._tok:
+            return cache[k][1]
+        heads = set()
+        for w in self._tok:
+            wb = w.encode('latin1')
+            if len(wb) >= k:
+                heads.add(wb[:k])
+            else:
+                for w2 in self._tok:
+                    for sep in (b'', b'_'):
+                        c = (wb + sep + w2.encode('latin1'))[:k]
+                        if len(c) == k:
+                            heads.add(c)
+        cache[k] = (self._tok, heads)
+        return heads
 
 
 # ---------------------------------------------------------------------------
@@ -207,11 +393,20 @@ class Bank:
         if d[8:12] != b'KNAB':
             raise ValueError('not a TDU .bnk file (KNAB magic missing)')
         count = u32(d, 0x28)
+        self.files = {}
+        if count == 0:              # empty banks exist (DEFAULT_GLOVES.BNK: header only)
+            return
         sec_files, sec_types, sec_names, sec_order = struct.unpack_from('<4I', d, 0x30)
         table = [struct.unpack_from('<II', d, sec_files + 8 + i * 16) for i in range(count)]
         names = []
         self._parse_tree(d, sec_names + 8, '', names)
-        order = list(d[sec_order + 8:sec_order + 8 + count])
+        # order table: 1 byte per entry, 2 bytes (u16) in banks with more
+        # than 255 files (COMMON_CLOTHES: 266); the size field tells which
+        width = 2 if u32(d, sec_order) >= count * 2 and count > 255 else 1
+        if width == 2:
+            order = list(struct.unpack_from('<%dH' % count, d, sec_order + 8))
+        else:
+            order = list(d[sec_order + 8:sec_order + 8 + count])
         self.files = {}
         for i, path in enumerate(names):
             idx = order[i] if i < len(order) else i
@@ -254,7 +449,8 @@ class Bank:
 # ---------------------------------------------------------------------------
 
 # vertex element type -> byte size (positions are always first, float3)
-ELEM_SIZE = {9: 4, 2: 4, 0: 4, 12: 8, 22: 4, 17: 4}
+# 6 = float3 (normals in some avatar meshes, e.g. DEF_BOT), 9 / 22 = DEC3N
+ELEM_SIZE = {9: 4, 2: 4, 0: 4, 12: 8, 22: 4, 17: 4, 6: 12}
 # slot order in the 7-entry descriptor
 SLOT_NAMES = ('normal', 'color', 'unknown2', 'uv', 'tangent', 'binormal', 'unknown6')
 
@@ -291,9 +487,22 @@ def strip_to_triangles(idx):
 
 
 def read_prim(d, o):
+    """One sub-mesh.  None for prims without index / vertex buffer (the
+    terrain PRIM of a heightmap sector, see read_heightmap).
+
+    Skinned meshes (avatars, clothes, pedestrians) have an 8-entry
+    descriptor: slots 6 (type 17) and 7 (type 20) are the skin weight /
+    bone index streams, 16 bytes per vertex together, stored after all
+    other streams, so they do not move positions, normals or UVs.  Their
+    PRIM chunk carries a BONE child (bone palette, u32 indices)."""
     ib_off, vb_off = struct.unpack_from('<II', d, o + 0x18)
+    if (not ib_off or not vb_off or d[ib_off:ib_off + 4] != b'DXIB'
+            or d[vb_off:vb_off + 4] != b'DXVB'):
+        return None
     p = Prim()
     p.material = u16(d, o + 0x2A)
+    if p.material == 0xFFFF:          # no material (e.g. door jamb helper in interiors)
+        p.material = 0
     nv = u32(d, o + 0x34)
     ni = u32(d, o + 0x3C)
     desc = [(d[o + 0x44 + i * 4], d[o + 0x45 + i * 4]) for i in range(7)]
@@ -310,7 +519,10 @@ def read_prim(d, o):
         for _ in range(count):
             blob = d[cur:cur + nv * size]
             if slot == 0:
-                p.normals = [dec3n(v) for (v,) in struct.iter_unpack('<I', blob)]
+                if etype == 6:
+                    p.normals = list(struct.iter_unpack('<3f', blob))
+                else:
+                    p.normals = [dec3n(v) for (v,) in struct.iter_unpack('<I', blob)]
             elif slot == 1:
                 p.colors = [((v >> 16) & 255, (v >> 8) & 255, v & 255, (v >> 24) & 255)
                             for (v,) in struct.iter_unpack('<I', blob)]
@@ -329,14 +541,73 @@ def read_3dg(d, names):
     geoa = find_chunk(d, b'GEOA')
     if not geoa:
         raise ValueError('GEOA chunk not found in .3DG')
-    hash_off = next(o for o, t, s, h in children(d, geoa[0]) if t == b'HASH')
+    # two layouts: car / interior banks nest the PRIMs inside their GEOM;
+    # avatar, clothes and terrain files write an empty GEOM followed by its
+    # PRIMs as siblings (up to the next GEOM)
+    owned = {}
+    cur = None
+    hash_off = None
+    for o, t, s, h in children(d, geoa[0]):
+        if t == b'HASH':
+            hash_off = o
+        elif t == b'GEOM':
+            cur = o
+            owned[o] = [c for c, ct, cs, ch in children(d, o) if ct == b'PRIM']
+        elif t == b'PRIM' and cur is not None:
+            owned[cur].append(o)
     out = {}
-    for _, raw, geom_off in read_hash(d, hash_off):
+    for _, raw, geom_off in read_hash(d, hash_off) if hash_off is not None else ():
         if d[geom_off:geom_off + 4] != b'GEOM':
             continue
-        prims = [read_prim(d, o) for o, t, s, h in children(d, geom_off) if t == b'PRIM']
-        out[names(raw)] = prims
+        prims = [read_prim(d, o) for o in owned.get(geom_off, ())]
+        out[names(raw)] = [p for p in prims if p is not None]
     return out
+
+
+# ---------------------------------------------------------------------------
+# terrain heightmaps (world sectors: Level/<island>/Area-*/.../Sector-*.bnk)
+# ---------------------------------------------------------------------------
+
+class Terrain:
+    """Square height grid.  heights[row * side + col], metres.
+
+    Neighbouring sectors along the 3rd name index (Sector-A-B-X-Y) share
+    their last / first column exactly; the placement of sectors in the world
+    is not decoded yet, so a terrain is imported at its own origin."""
+    __slots__ = ('name', 'side', 'size_x', 'size_z', 'heights', 'material')
+
+
+def read_heightmap(d3g, d3dd):
+    """Terrain of a sector / area bank, or None.
+
+    .3DD: OBJA holds an HMAP chunk instead of OBJ.; HMAP + 0x20 / + 0x28 =
+    size along X / Z (384 m sector, 3072 m area).  .3DG: one PRIM without
+    buffers, one DXVB whose data starts at chunk + 0x10: side * side float32
+    heights (257 x 257, 1.5 m spacing in a sector), a few padding bytes."""
+    obja = find_chunk(d3dd, b'OBJA')
+    if not obja:
+        return None
+    hm = next((o for o, t, s, h in children(d3dd, obja[0]) if t == b'HMAP'), None)
+    if hm is None:
+        return None
+    vba = find_chunk(d3g, b'VBA.')
+    if not vba:
+        return None
+    vb = next((o for o, t, s, h in children(d3g, vba[0]) if t == b'DXVB'), None)
+    if vb is None:
+        return None
+    n = (u32(d3g, vb + 8) - 0x10) // 4
+    side = int(n ** 0.5)
+    while (side + 1) * (side + 1) <= n:
+        side += 1
+    if side < 2:
+        return None
+    t = Terrain()
+    t.side = side
+    t.size_x, t.size_z = struct.unpack_from('<f', d3dd, hm + 0x20)[0], struct.unpack_from('<f', d3dd, hm + 0x28)[0]
+    t.heights = struct.unpack_from('<%df' % (side * side), d3g, vb + 0x10)
+    t.name = t.material = None
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +639,8 @@ def read_3dd(d, names):
 
     insts = {}
     insa = find_chunk(d, b'INSA')
+    if not insa:
+        return []
     h = next(o for o, t, s, hs in children(d, insa[0]) if t == b'HASH')
     for ent, raw, ins_off in read_hash(d, h):
         inst = Instance()
@@ -570,17 +843,25 @@ def texture_info(d):
     w, h = struct.unpack_from('<HH', d, 0x28)
     mips = max(1, d[0x2E])
     fmt = d[0x3C]
-    bpp = u32(d, 0x40) >> 8
-    if bpp == 32:
+    # the format byte decides (0x33 DXT1, 0x35 DXT3, 0x37 DXT5, 0x1D A8R8G8B8).
+    # The dword at 0x40 is NOT reliable: 0x400/0x800/0x2000 in car banks,
+    # always 0x200 in interior banks.
+    if fmt == 0x1D:
         kind = 'ARGB8'
-    elif bpp == 4:
-        kind = 'DXT1'
-    elif bpp == 8:
-        kind = _FOURCC.get(fmt, b'DXT5').decode()
     elif fmt in _FOURCC:
         kind = _FOURCC[fmt].decode()
     else:
-        raise ValueError('unknown 2DB format 0x%02X (%d bpp) in %s' % (fmt, bpp, name))
+        # unknown code: guess from the payload size of one mip chain
+        faces = 6 if is_cubemap(d) else 1
+        per_px = (len(d) - 0x50) / float(faces * w * h * 4 / 3)
+        if per_px > 3:
+            kind = 'ARGB8'
+        elif per_px > 0.75:
+            kind = 'DXT5'
+        elif per_px > 0.3:
+            kind = 'DXT1'
+        else:
+            raise ValueError('unknown 2DB format 0x%02X in %s' % (fmt, name))
     return name, w, h, mips, kind
 
 
@@ -660,14 +941,311 @@ def convert_2db(d):
 # ---------------------------------------------------------------------------
 
 class Car:
+    """One model of a bank (a car, a rim, a body, a piece of clothing, an
+    interior scene, a terrain sector ...).  The name is historical."""
+
     def __init__(self):
+        self.name = ''
         self.geoms = {}
         self.instances = []
         self.materials = {}
+        self.terrains = {}   # geom name -> Terrain (heightmap sectors)
         self.textures = {}   # upper-case name -> dds bytes
         self.shared_textures = set()   # names that came from a common bank
         self.cubemaps = {}             # upper-case name -> 6 face DDS (+X,-X,+Y,-Y,+Z,-Z)
+        self.texture_errors = []       # (name, message) of textures that could not be read
         self.names = None
+        self.synthetic_instances = False   # True when there was no .3DD
+        self.hinges = []     # traffic cars: Hinge list from the .dhk
+        self.locks = []      # traffic cars: Lock list from the .dhk
+        self.bodies = []     # traffic cars: Body list from the .dhk
+
+    @property
+    def kind(self):
+        """'car' for car / car interior banks (TDU car naming rules apply),
+        'terrain' for heightmap sectors, 'model' for everything else."""
+        if self.terrains:
+            return 'terrain'
+        names = {i.name for i in self.instances}
+        if 'D_CAR' in names or any(n.startswith(('D_RIM_', 'D_TIRE_', 'COCK_')) for n in names):
+            # traffic cars: one-piece BODY + driver silhouette, wheels
+            # without rim / tyre mounts, paint colour set at runtime
+            if self.hinges or self.locks or ('PERSO' in names and not any(n.startswith('D_RIM_') for n in names)):
+                return 'traffic'
+            return 'car'
+        if self.name.upper().endswith('_I') and any(n.startswith(('D_INT', 'INT_', 'STEER')) for n in names):
+            return 'car'
+        return 'model'
+
+
+# .dhk: traffic-car physics.  A TDU header, then a Havok binary packfile.
+#
+# TDU header (before the packfile magic):
+#   name lists: shape names with their body index, constraint names
+#     (<PART>_0, <PART>_1 ...) with their index and a lock flag
+#   body block:  u32 count, pad; then 0x80 per rigid body: rotation rows
+#     (+0x00), translation (+0x30), inertia tensor rows (+0x40), mass kg
+#     (+0x70).  Chassis first; matched to Havok bodies by position.
+#   constraint block (right after): u32 count, pad; then 0x10 per
+#     constraint: break threshold (-1 = unbreakable).  Index = rank of the
+#     hkConstraintInstance's id at +0x20.
+# Havok (__data__ section): see read_physics.
+
+NEVER_BREAKS = 1.0e9        # written for "can't break": never reached in a crash
+
+
+class Hinge:
+    """A limited hinge.  pivot / axle / perp1 / perp2 are in car (D_CAR)
+    space, game axes; body = car-space position of the part's rigid body
+    (= its 3DD position); min / max in radians; breaks_at = break threshold
+    (None: unbreakable, no breakable wrapper in the file)."""
+    def __init__(self):
+        self.body = self.pivot = self.axle = self.perp1 = self.perp2 = None
+        self.min = self.max = 0.0
+        self.breaks_at = None
+        # for writing back: byte offsets in the .dhk, body A / B matrices
+        self.offset = self.breaks_offset = self.header_offset = None
+        self.body_a = self.body_b = None
+
+
+class Lock:
+    """A breakable lock: hkBreakableConstraintData around a generic (fixed)
+    constraint.  Holds an SP part (mirror, cargo box, light bar ...), a
+    bumper corner, or a hood / lid latch until the force passes breaks_at;
+    then the part is free (falls off, or swings on its hinge).
+    body / other = car-space positions of the two rigid bodies."""
+    def __init__(self):
+        self.body = self.other = None
+        self.breaks_at = 0.0
+        self.breaks_offset = self.header_offset = None
+
+
+class Body:
+    """A rigid body: pos (car space), mass kg, friction, bounce
+    (restitution).  Offsets for writing back."""
+    def __init__(self):
+        self.pos = None
+        self.mass = self.friction = self.bounce = 0.0
+        self.rb = self.motion = self.header = None
+
+
+def _open_dhk(d):
+    base = d.find(bytes.fromhex('57e0e05710c0c010'))
+    if base < 0:
+        raise ValueError('no Havok packfile in the .dhk')
+    h = d[base:]
+    secs = {}
+    for i in range(u32(h, 0x14)):
+        o = 0x40 + i * 0x30
+        secs[h[o:o + 19].split(b'\0')[0]] = struct.unpack_from('<7I', h, o + 20)
+    cn = secs[b'__classnames__'][0]
+    ds, loc, glo, vir, exp, imp, end = secs[b'__data__']
+    classes, ptrs = {}, {}
+    for o in range(ds + vir, ds + (exp if exp != 0xffffffff else imp), 12):
+        src, _, name = struct.unpack_from('<3I', h, o)
+        if src == 0xffffffff:
+            break
+        classes[src] = h[cn + name:h.index(b'\0', cn + name)].decode('latin1')
+    for o in range(ds + glo, ds + vir, 12):
+        src, _, dst = struct.unpack_from('<3I', h, o)
+        if src == 0xffffffff:
+            break
+        ptrs[src] = dst
+    return base, base + ds, h[ds:], classes, ptrs
+
+
+def _header_blocks(d, base, nbodies, ncons):
+    """(body records offset, constraint thresholds offset) in the TDU
+    header, or (None, None)."""
+    pad = b'\xcd' * 4
+    for o in range(0, base - 16, 16):
+        if u32(d, o) != nbodies or d[o + 4:o + 8] != pad:
+            continue
+        c = o + 0x10 + nbodies * 0x80
+        if c + 0x10 + ncons * 0x10 <= base and u32(d, c) == ncons and d[c + 4:c + 8] == pad:
+            return o + 0x10, c + 0x10
+    return None, None
+
+
+def read_physics(d):
+    """(hinges, locks, bodies) of a .dhk.
+    Havok offsets used (32-bit packfile):
+      hkRigidBody +0x50 -> motion; +0x5C friction, +0x60 restitution
+      motion +0x10.. rotation rows, +0x40 translation, +0xC0 1/mass,
+             +0xF0 inverse inertia (xyz) and 1/mass (w)
+      hkConstraintInstance +0x0C data, +0x10 body A (part), +0x14 body B,
+             +0x20 id (rank = header index)
+      hkBreakableConstraintData +0x0C wrapped data, +0x14 threshold
+      hkLimitedHingeConstraintData +0x0C min, +0x10 max, +0x20.. pivot,
+             axle, perp1, perp2 (body A), +0x60.. pivot, axle, perp2 (B)"""
+    base, dbase, data, classes, ptrs = _open_dhk(d)
+
+    def vec(o):
+        return struct.unpack_from('<3f', data, o)
+
+    def body_matrix(rb):
+        m = ptrs[rb + 0x50]
+        return [vec(m + 0x10), vec(m + 0x20), vec(m + 0x30), vec(m + 0x40)]
+
+    def to_car(M, v, point):
+        r = [sum(v[k] * M[k][j] for k in range(3)) for j in range(3)]
+        return tuple(r[j] + M[3][j] for j in range(3)) if point else tuple(r)
+
+    rbs = sorted(o for o, c in classes.items() if c == 'hkRigidBody')
+    cis = sorted(o for o, c in classes.items() if c == 'hkConstraintInstance')
+    rank = {o: k for k, o in enumerate(sorted(cis, key=lambda o: (u32(data, o + 0x20), o)))}
+    hb, hc = _header_blocks(d, base, len(rbs), len(cis))
+
+    bodies = []
+    for rb in rbs:
+        b = Body()
+        m = ptrs[rb + 0x50]
+        b.pos = vec(m + 0x40)
+        inv = struct.unpack_from('<f', data, m + 0xFC)[0]
+        b.mass = 1.0 / inv if inv else 0.0
+        b.friction, b.bounce = struct.unpack_from('<2f', data, rb + 0x5C)
+        b.rb, b.motion = dbase + rb, dbase + m
+        if hb is not None:
+            # header positions can differ by a few mm (Police1, Bus1): nearest
+            best, bd = None, 0.02
+            for k in range(len(rbs)):
+                r = hb + k * 0x80
+                dist = max(abs(a - c) for a, c in zip(struct.unpack_from('<3f', d, r + 0x30), b.pos))
+                if dist < bd:
+                    best, bd = r, dist
+            b.header = best
+        bodies.append(b)
+
+    hinges, locks = [], []
+    for o in cis:
+        cd, a, bb = ptrs.get(o + 0x0C), ptrs.get(o + 0x10), ptrs.get(o + 0x14)
+        if None in (cd, a, bb):
+            continue
+        hdr = hc + rank[o] * 0x10 if hc is not None else None
+        brk = brk_off = None
+        if classes.get(cd) == 'hkBreakableConstraintData':
+            brk = struct.unpack_from('<f', data, cd + 0x14)[0]
+            brk_off = dbase + cd + 0x14
+            cd = ptrs.get(cd + 0x0C)
+        kind = classes.get(cd)
+        if kind == 'hkLimitedHingeConstraintData':
+            M = body_matrix(a)
+            hg = Hinge()
+            hg.min, hg.max = struct.unpack_from('<2f', data, cd + 0x0C)
+            hg.pivot = to_car(M, vec(cd + 0x20), True)
+            hg.axle = to_car(M, vec(cd + 0x30), False)
+            hg.perp1 = to_car(M, vec(cd + 0x40), False)
+            hg.perp2 = to_car(M, vec(cd + 0x50), False)
+            hg.body = M[3]
+            hg.breaks_at = brk
+            hg.offset, hg.breaks_offset, hg.header_offset = dbase + cd, brk_off, hdr
+            hg.body_a, hg.body_b = M, body_matrix(bb)
+            hinges.append(hg)
+        elif kind == 'hkGenericConstraintData' and brk is not None:
+            lk = Lock()
+            lk.body, lk.other = body_matrix(a)[3], body_matrix(bb)[3]
+            lk.breaks_at = brk
+            lk.breaks_offset, lk.header_offset = brk_off, hdr
+            locks.append(lk)
+    return hinges, locks, bodies
+
+
+def read_dhk(d):
+    return read_physics(d)[0]
+
+
+def read_dhk_locks(d):
+    return read_physics(d)[1]
+
+
+def _to_local(M, v, point):
+    """car space -> body space (M: rotation rows + translation row)."""
+    if point:
+        v = [v[j] - M[3][j] for j in range(3)]
+    return tuple(sum(v[k] * M[j][k] for k in range(3)) for j in range(3))   # x R^T
+
+
+def _norm(v):
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return tuple(x / n for x in v)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def write_dhk(d, hinges=(), locks=(), bodies=()):
+    """Patch changed hinges / locks / bodies into a .dhk (objects from
+    read_physics of the same bytes).  Hinges: pivot / axle / perp1 (car
+    space), limits, threshold; perp2 is rebuilt as axle x perp1.  Locks:
+    threshold.  Bodies: mass (inertia scaled with it), friction, bounce.
+    Thresholds and masses are written to the Havok data and to the TDU
+    header copy.  The file keeps its size and every pointer."""
+    out = bytearray(d)
+    for h in hinges:
+        axle = _norm(h.axle)
+        p1 = h.perp1
+        dot = sum(a * b for a, b in zip(p1, axle))
+        p1 = _norm(tuple(p1[j] - dot * axle[j] for j in range(3)))
+        p2 = _cross(axle, p1)
+        o = h.offset
+        struct.pack_into('<2f', out, o + 0x0C, h.min, h.max)
+        for k, (M, vecs) in enumerate(((h.body_a, ((h.pivot, True), (axle, False), (p1, False), (p2, False))),
+                                       (h.body_b, ((h.pivot, True), (axle, False), (p2, False))))):
+            base = o + (0x20 if k == 0 else 0x60)
+            for n, (v, point) in enumerate(vecs):
+                struct.pack_into('<3f', out, base + n * 0x10, *_to_local(M, v, point))
+        if h.breaks_offset is not None and h.breaks_at is not None:
+            struct.pack_into('<f', out, h.breaks_offset, h.breaks_at)
+            if h.header_offset is not None:
+                struct.pack_into('<f', out, h.header_offset, h.breaks_at)
+    for lk in locks:
+        struct.pack_into('<f', out, lk.breaks_offset, lk.breaks_at)
+        if lk.header_offset is not None:
+            struct.pack_into('<f', out, lk.header_offset, lk.breaks_at)
+    for b in bodies:
+        old_inv = struct.unpack_from('<f', d, b.motion + 0xFC)[0]
+        old = 1.0 / old_inv if old_inv else 0.0       # 0: driven body (TruckR trailer wheels), no mass
+        if old and b.mass > 0 and abs(b.mass - old) > 1e-4:
+            k = b.mass / old
+            inv = struct.unpack_from('<3f', d, b.motion + 0xF0)
+            struct.pack_into('<4f', out, b.motion + 0xF0, *(x / k for x in inv), 1.0 / b.mass)
+            struct.pack_into('<f', out, b.motion + 0xC0, 1.0 / b.mass)
+            if b.header is not None:
+                for r in range(3):
+                    row = struct.unpack_from('<3f', d, b.header + 0x40 + r * 0x10)
+                    struct.pack_into('<3f', out, b.header + 0x40 + r * 0x10, *(x * k for x in row))
+                struct.pack_into('<f', out, b.header + 0x70, b.mass)
+        struct.pack_into('<2f', out, b.rb + 0x5C, b.friction, b.bounce)
+    return bytes(out)
+
+
+def patch_bank(d, path, data):
+    """Copy of bank bytes d with the file at path replaced by data (same
+    size only).  Its file-table value is set to 0, like the community bank
+    tools do (installed modded banks have 0 there)."""
+    b = Bank(d)
+    off, size = b.files[path]
+    if len(data) != size:
+        raise ValueError('%s: new size %d differs from %d' % (path, len(data), size))
+    out = bytearray(d)
+    out[off:off + size] = data
+    sec_files = u32(d, 0x30)
+    for i in range(u32(d, 0x28)):
+        e = sec_files + 8 + i * 16
+        if struct.unpack_from('<2I', d, e) == (off, size):
+            struct.pack_into('<I', out, e + 12, 0)
+    return bytes(out)
+
+
+def bank_file(path, ext):
+    """(bank bytes, path in bank, file bytes) of the first file with ext."""
+    d = open(path, 'rb').read()
+    b = Bank(d)
+    found = b.find(ext)
+    if not found:
+        raise ValueError('no %s file in %s' % (ext, os.path.basename(path)))
+    return d, found[0], b.get(found[0])
 
 
 def _loose_files(path):
@@ -687,36 +1265,85 @@ def _loose_files(path):
     return found
 
 
-def load_car(path, strings_file=None, load_textures=True, extra_texture_dirs=None, common_banks=None):
-    """Load from a .bnk or from any of the loose .3DG/.3DD/.2DM files."""
-    car = Car()
+def _group_models(files):
+    """{path: bytes-getter} -> ordered {stem: {'.3DG': get, '.3DD': get, '.2DM': [get, ...]}}.
+
+    A bank can hold several models (COMMON_BODIES: MAN_BODY, MAN_LOD ...;
+    a world sector: Sector-x terrain + Sector-x-O objects).  Files belong
+    together by file name (case-insensitive).  .2DM files without their own
+    geometry (DEFAULT_TOPS_SHIRT_MAT, MAT, *_COLORS) are extra material
+    sources: a model uses its own .2DM first, then those whose name starts
+    with its own, then all others, for material names still missing."""
+    by_stem = {}
+    order = []
+    for path, get in files:
+        stem, e = os.path.splitext(os.path.basename(path))
+        e = e.upper()
+        if e not in ('.3DG', '.3DD', '.2DM'):
+            continue
+        key = stem.upper()
+        if key not in by_stem:
+            by_stem[key] = {'stem': stem, '.2DM': []}
+            order.append(key)
+        if e == '.2DM':
+            by_stem[key]['.2DM'].append(get)
+        else:
+            by_stem[key][e] = get
+    models = {}
+    for key in order:
+        m = by_stem[key]
+        if '.3DG' not in m:
+            continue
+        mats = list(m['.2DM'])
+        others = [k for k in order if k != key and '.3DG' not in by_stem[k]]
+        others.sort(key=lambda k: (not k.startswith(key), order.index(k)))
+        for k in others:
+            mats += by_stem[k]['.2DM']
+        models[m['stem']] = {'.3DG': m['.3DG'], '.3DD': m.get('.3DD'), '.2DM': mats}
+    return models
+
+
+def bank_models(path):
+    """Model names in a .bnk (or the loose file's own stem)."""
+    if os.path.splitext(path)[1].upper() != '.BNK':
+        return [os.path.splitext(os.path.basename(path))[0]]
+    with open(path, 'rb') as f:
+        bank = Bank(f.read())
+    return list(_group_models([(p, None) for p in bank.files]))
+
+
+def load_models(path, strings_file=None, load_textures=True, extra_texture_dirs=None,
+                common_banks=None, only=None, skipped=None):
+    """Load every model of a .bnk (or the loose .3DG/.3DD/.2DM files).
+
+    only: optional iterable of model names (case-insensitive) to load.
+    skipped: optional list; (model name, reason) is appended for models
+    that could not be read (the others are still returned).
+    Textures of the bank are converted once and shared by all models."""
     ext = os.path.splitext(path)[1].upper()
-    blobs = {}
     tex_blobs = []          # (full name or None, data)
     if ext == '.BNK':
         with open(path, 'rb') as f:
             bank = Bank(f.read())
         known = [os.path.splitext(os.path.basename(p))[0] for p in bank.files]
+        files = [(p, (lambda p=p: bank.get(p))) for p in bank.files]
         for p in bank.files:
-            e = os.path.splitext(p)[1].upper()
-            if e in ('.3DG', '.3DD', '.2DM'):
-                blobs[e] = bank.get(p)
-            elif e == '.2DB':
+            if p.upper().endswith('.2DB'):
                 tex_blobs.append((os.path.splitext(os.path.basename(p))[0], bank.get(p)))
     else:
         found = _loose_files(path)
         known = []
+        files = []
         for e in ('.3DG', '.3DD', '.2DM'):
             if e in found:
-                with open(found[e], 'rb') as f:
-                    blobs[e] = f.read()
+                files.append((found[e], (lambda fp=found[e]: open(fp, 'rb').read())))
         for p in found.get('.2DB', []):
             known.append(os.path.splitext(os.path.basename(p))[0])
             with open(p, 'rb') as f:
                 tex_blobs.append((os.path.splitext(os.path.basename(p))[0], f.read()))
 
     # shared banks (e.g. common_car.bnk): register their file names first so
-    # folded texture names in the car's materials resolve against them
+    # folded texture names in the materials resolve against them
     shared = []
     for bp in common_banks or ():
         if not bp or not os.path.isfile(bp):
@@ -726,51 +1353,135 @@ def load_car(path, strings_file=None, load_textures=True, extra_texture_dirs=Non
         shared.append(sb)
         known += [os.path.splitext(os.path.basename(p))[0] for p in sb.find('.2db')]
 
+    if ext == '.BNK' and not bank.files:
+        raise ValueError('the bank is empty (no files inside), nothing to import')
+    models = _group_models(files)
+    if not models:
+        raise ValueError('no .3DG geometry found')
+    if only:
+        want = {n.upper() for n in only}
+        models = {k: v for k, v in models.items() if k.upper() in want}
+        if not models:
+            raise ValueError('model(s) not found in the bank: ' + ', '.join(only))
+
     names = NameResolver(known)
     if strings_file:
         names.add_file(strings_file)
-    car.names = names
-    if '.3DG' not in blobs:
-        raise ValueError('no .3DG geometry found')
-    car.geoms = read_3dg(blobs['.3DG'], names)
-    if '.3DD' in blobs:
-        car.instances = read_3dd(blobs['.3DD'], names)
-    if '.2DM' in blobs:
-        car.materials = read_2dm(blobs['.2DM'], names)
+
+    textures, cubemaps, errors = {}, {}, []
     if load_textures:
         for full, b in tex_blobs:
             try:
                 n, dds = convert_2db(b)
-            except ValueError:
+            except (ValueError, struct.error, IndexError) as e:
+                errors.append((full or '?', str(e)))
                 continue
-            car.textures[(full or n).upper()] = dds
+            textures[(full or n).upper()] = dds
             if is_cubemap(b):
-                car.cubemaps[(full or n).upper()] = cube_faces(b)
-        needed = {t.upper() for m in car.materials.values()
-                  for k, t in m.layers_compat if t} - set(car.textures)
-        for sb in shared:
-            for p in sb.find('.2db'):
-                stem = os.path.splitext(os.path.basename(p))[0].upper()
-                if stem in ('CUBEMAP', 'CUBEMAPB', 'CUBEINT', 'CUBEINTB') and stem not in car.cubemaps:
-                    try:                       # environments for the World option
-                        raw = sb.get(p)
+                cubemaps[(full or n).upper()] = cube_faces(b)
+
+    out = []
+    for stem, m in models.items():
+        car = Car()
+        car.name = stem
+        car.names = names
+        d3g = m['.3DG']()
+        try:
+            car.geoms = read_3dg(d3g, names)
+        except (ValueError, struct.error, IndexError, StopIteration) as e:
+            if skipped is not None:
+                skipped.append((stem, str(e) or type(e).__name__))
+            continue
+        d3d = m['.3DD']() if m['.3DD'] else None
+        if d3d is not None:
+            try:
+                car.instances = read_3dd(d3d, names)
+            except (ValueError, struct.error, IndexError, StopIteration, TypeError):
+                car.instances = []
+            if not car.instances:
+                d3d = None
+        if d3d is not None:
+            terrain = read_heightmap(d3g, d3d)
+            if terrain is not None:
+                empty = [g for g, prims in car.geoms.items() if not prims]
+                terrain.name = empty[0] if empty else stem
+                inst = next((i for i in car.instances if i.object == terrain.name), None)
+                terrain.material = inst.materials[0] if inst and inst.materials else None
+                car.terrains[terrain.name] = terrain
+        else:
+            # geometry without a scene file: one instance per geometry
+            car.synthetic_instances = True
+            for g in car.geoms:
+                inst = Instance()
+                inst.name = inst.object = g
+                inst.offset = len(car.instances)
+                inst.matrix = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                               0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+                inst.materials, inst.parent = [], None
+                car.instances.append(inst)
+        dhk = next((g for fp, g in files if os.path.splitext(os.path.basename(fp))[0].upper() == stem.upper()
+                    and fp.upper().endswith('.DHK')), None)
+        if dhk is not None:
+            try:
+                raw = dhk()
+                car.hinges, car.locks, car.bodies = read_physics(raw)
+            except (ValueError, struct.error, IndexError, KeyError, ZeroDivisionError):
+                car.hinges, car.locks, car.bodies = [], [], []
+        for get in m['.2DM']:
+            for k, v in read_2dm(get(), names).items():
+                car.materials.setdefault(k, v)
+        if car.synthetic_instances:
+            # without a material bank, prims index the .2DM's own order
+            for inst in car.instances:
+                inst.materials = list(car.materials)
+        car.textures = dict(textures)
+        car.cubemaps = dict(cubemaps)
+        car.texture_errors = list(errors)
+        if load_textures:
+            _shared_textures(car, shared)
+            for folder in extra_texture_dirs or ():
+                add_texture_folder(car, folder)
+        out.append(car)
+    if not out:
+        raise ValueError('no readable model in the bank' + (
+            ': ' + '; '.join('%s: %s' % x for x in skipped) if skipped else ''))
+    return out
+
+
+def _shared_textures(car, shared):
+    needed = {t.upper() for m in car.materials.values()
+              for k, t in m.layers_compat if t} - set(car.textures)
+    for sb in shared:
+        for p in sb.find('.2db'):
+            stem = os.path.splitext(os.path.basename(p))[0].upper()
+            if stem in ('CUBEMAP', 'CUBEMAPB', 'CUBEINT', 'CUBEINTB') and stem not in car.cubemaps:
+                try:                       # environments for the World option
+                    raw = sb.get(p)
+                    car.cubemaps[stem] = cube_faces(raw)
+                    car.textures.setdefault(stem, convert_2db(raw)[1])
+                except ValueError:
+                    pass
+            if stem in needed:
+                try:
+                    raw = sb.get(p)
+                    car.textures[stem] = convert_2db(raw)[1]
+                    car.shared_textures.add(stem)
+                    if is_cubemap(raw):
                         car.cubemaps[stem] = cube_faces(raw)
-                        car.textures.setdefault(stem, convert_2db(raw)[1])
-                    except ValueError:
-                        pass
-                if stem in needed:
-                    try:
-                        raw = sb.get(p)
-                        car.textures[stem] = convert_2db(raw)[1]
-                        car.shared_textures.add(stem)
-                        if is_cubemap(raw):
-                            car.cubemaps[stem] = cube_faces(raw)
-                        needed.discard(stem)
-                    except ValueError:
-                        pass
-        for folder in extra_texture_dirs or ():
-            add_texture_folder(car, folder)
-    return car
+                    needed.discard(stem)
+                except ValueError:
+                    pass
+
+
+def load_car(path, strings_file=None, load_textures=True, extra_texture_dirs=None, common_banks=None):
+    """Load the main model of a .bnk or the loose .3DG/.3DD/.2DM files: the
+    one named like the bank, else the first one with instances."""
+    models = load_models(path, strings_file, load_textures, extra_texture_dirs, common_banks)
+    stem = os.path.splitext(os.path.basename(path))[0].upper()
+    for car in models:
+        if car.name.upper() == stem:
+            return car
+    return max(models, key=lambda c: len(c.instances))
 
 
 def add_texture_folder(car, folder):

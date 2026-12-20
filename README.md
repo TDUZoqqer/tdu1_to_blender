@@ -2,8 +2,9 @@
 
 ![Screenshot of a vanilla TDU1 car inside blender.](https://media.discordapp.net/attachments/563037697095237662/1581728899463643268/preview.png?ex=6b202b54&is=6b1ed9d4&hm=934d3a8dc3249d8ce666a77e583dc315ef5e78639d14db1ac581822aed1d26e9&format=webp&quality=lossless)
 
-Blender add-on that imports **Test Drive Unlimited (2006)** cars directly
-from the game's `.bnk` banks: geometry, the full game hierarchy, materials
+Blender add-on that imports **Test Drive Unlimited (2006)** banks directly:
+cars, rims, avatar bodies, clothes, pedestrians, interiors, FX and world
+terrain sectors, from the game's `.bnk` banks: geometry, the full game hierarchy, materials
 with their real game values, and textures.  The material values can be
 edited in a simple panel and written back to the game format byte for byte;
 a full exporter is the next step.

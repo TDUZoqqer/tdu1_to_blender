@@ -286,7 +286,11 @@ def _find_image(name):
         return None
     img = _PICKED.get(name.upper())
     if img is not None:
-        return img
+        try:
+            img.name                            # removed when the file was reloaded
+            return img
+        except ReferenceError:
+            del _PICKED[name.upper()]
     key = name.lower()
     for img in bpy.data.images:
         if img.name.lower() == key or img.get('tdu_texture', '').lower() == key:
@@ -301,6 +305,23 @@ def _set_method(mat, method, show_backface=True):
         mat.blend_method = 'BLEND' if method == 'BLENDED' else 'HASHED'
     if hasattr(mat, 'use_backface_culling'):
         mat.use_backface_culling = False
+
+
+TRAFFIC_PAINT = '6664d63183343866'
+
+
+def traffic_layout(t):
+    """Traffic-car paint (Vehicules/Traffic*): the colour is set by the game
+    at runtime.  Returns (shading slot, decal slot) or None.
+      traffic paint shader: SHADOW = BODY_MAP (UV 1), DETAIL = LTG_OF (UV 2),
+                            NORMAL = TS_RAY / TS_DIRT (UV 3, tiling)
+      low LOD body (P_LR):  DETAIL = BODY_MAP (UV 1), DETAIL2 = LTG_OF (UV 2)"""
+    slots = {l.kind.upper(): l.texture.upper() for l in t.layers if l.texture}
+    if t.shader_id == TRAFFIC_PAINT:
+        return 'SHADOW', 'DETAIL'
+    if slots.get('DETAIL') == 'BODY_MAP' and 'DETAIL2' in slots:
+        return 'DETAIL', 'DETAIL2'
+    return None
 
 
 def build_preview(mat):
@@ -346,7 +367,7 @@ def build_preview(mat):
 
     # diffuse = material diffuse x colour texture
     base_out = None
-    color_tex = layers.get('DETAIL') or layers.get('COLOR')
+    color_tex = colour_texture(t)
     img = _find_image(color_tex)
     alpha_out = None
     # livery: a PAINT* material with a colour texture that is set to opaque
@@ -355,6 +376,39 @@ def build_preview(mat):
     # alpha blend / alpha test (wheel arches, fuel caps ...) stay transparent.
     is_paint = re.sub(r'\.\d{3}$', '', mat.name).upper().startswith('PAINT')
     livery = bool(img) and is_paint and (src, dst) == (2, 1) and t.alpha_ref < 0x20
+    # avatar skin (SKIN slot): the alpha channel is a mask (mostly ~0), not
+    # transparency; using it cuts holes into the body
+    skin = bool(img) and layers.get('SKIN') == color_tex
+    if skin:
+        img.alpha_mode = 'NONE'
+    traffic = traffic_layout(t)
+    mat['tdu_traffic'] = bool(traffic)
+    if traffic:
+        img = None
+        shade_kind, decal_kind = traffic
+        # paint colour (scene setting, live) x baked shading, decals over it
+        # by their alpha
+        pa = N.new('ShaderNodeAttribute'); pa.attribute_type = 'VIEW_LAYER'
+        pa.attribute_name = 'tdu_traffic_paint'; pa.location = (-600, 750)
+        pa.label = 'traffic paint colour (TDU Lights panel)'
+        base_out = pa.outputs['Color']
+        simg = _find_image(layers.get(shade_kind))
+        if simg:
+            sn = N.new('ShaderNodeTexImage'); sn.image = simg; sn.location = (-600, 500)
+            sn.label = 'Paint shading: ' + layers[shade_kind]
+            mm = N.new('ShaderNodeMix'); mm.data_type = 'RGBA'; mm.blend_type = 'MULTIPLY'
+            mm.location = (-300, 600); mm.inputs['Factor'].default_value = 1.0; mm.label = 'paint x shading'
+            L.new(base_out, mm.inputs[6]); L.new(sn.outputs['Color'], mm.inputs[7])
+            base_out = mm.outputs[2]
+        dimg = _find_image(layers.get(decal_kind))
+        if dimg:
+            dn = N.new('ShaderNodeTexImage'); dn.image = dimg; dn.location = (-600, 250)
+            dn.label = 'Decals: ' + layers[decal_kind]
+            md = N.new('ShaderNodeMix'); md.data_type = 'RGBA'; md.blend_type = 'MIX'
+            md.location = (-100, 400); md.label = 'decals over paint (alpha)'
+            L.new(dn.outputs['Alpha'], md.inputs['Factor'])
+            L.new(base_out, md.inputs[6]); L.new(dn.outputs['Color'], md.inputs[7])
+            base_out = md.outputs[2]
     if img:
         tn = N.new('ShaderNodeTexImage'); tn.image = img; tn.location = (-600, 300)
         tn.label = 'DETAIL/COLOR: ' + color_tex
@@ -368,8 +422,24 @@ def build_preview(mat):
         else:
             mix.blend_type = 'MULTIPLY'; mix.label = 'x diffuse'
             mix.inputs['Factor'].default_value = 1.0
-            alpha_out = tn.outputs['Alpha']
+            alpha_out = None if skin else tn.outputs['Alpha']
         base_out = mix.outputs[2]
+    # material family: x tiling material texture (UV 1) x baked shadow/AO (UV 2)
+    for k, (kind, label, y) in enumerate((('MATERIAL', 'MATERIAL: ', 650), ('SHADOW', 'SHADOW: ', 500))):
+        mimg = None if traffic else _find_image(layers.get(kind))
+        if not mimg:
+            continue
+        mt = N.new('ShaderNodeTexImage'); mt.image = mimg; mt.location = (-600, y)
+        mt.label = label + layers[kind]
+        mm = N.new('ShaderNodeMix'); mm.data_type = 'RGBA'; mm.blend_type = 'MULTIPLY'
+        mm.location = (-100, y); mm.inputs['Factor'].default_value = 1.0
+        mm.label = 'x ' + kind.lower()
+        if base_out is not None:
+            L.new(base_out, mm.inputs[6])
+        else:
+            mm.inputs[6].default_value = dif
+        L.new(mt.outputs['Color'], mm.inputs[7])
+        base_out = mm.outputs[2]
     if base_out:
         L.new(base_out, bsdf.inputs['Base Color'])
     else:
@@ -401,24 +471,40 @@ def build_preview(mat):
         tn = N.new('ShaderNodeTexImage'); tn.image = img; tn.location = (-750, -350)
         tn.label = 'NORMAL: ' + layers['NORMAL']
         _noncolor(img)
-        # game maps are Y-up: R = X, G = up, B = depth.  Blender wants
-        # R = X, G = Y, B = up, so swizzle to (R, 1-B, G).  WS_ maps are
-        # object space (part shape baked in), TS_ maps are tangent space.
-        sep = N.new('ShaderNodeSeparateColor'); sep.location = (-420, -350)
-        inv = N.new('ShaderNodeMath'); inv.operation = 'SUBTRACT'; inv.location = (-300, -420)
-        inv.inputs[0].default_value = 1.0
-        comb = N.new('ShaderNodeCombineColor'); comb.location = (-180, -350)
-        comb.label = 'swizzle Y-up -> Z-up'
-        L.new(tn.outputs['Color'], sep.inputs['Color'])
-        L.new(sep.outputs['Red'], comb.inputs['Red'])
-        L.new(sep.outputs['Blue'], inv.inputs[1])
-        L.new(inv.outputs[0], comb.inputs['Green'])
-        L.new(sep.outputs['Green'], comb.inputs['Blue'])
+        # three kinds of normal maps in TDU:
+        #   WS_*   object space, Y up (part shape baked in)       -> swizzle
+        #   TS_*   tangent space, Y up (green = up)                -> swizzle
+        #   others decided by content: blue-dominant = standard tangent
+        #          space (interior *_N maps), green = Y-up tangent,
+        #          rainbow = object space
+        nkind = normal_map_kind(img, layers['NORMAL'])
         nm = N.new('ShaderNodeNormalMap'); nm.location = (0, -350)
-        nm.space = 'TANGENT' if layers['NORMAL'].upper().startswith('TS_') else 'OBJECT'
-        nm.label = 'normal map (%s)' % nm.space.lower()
-        L.new(comb.outputs['Color'], nm.inputs['Color'])
-        L.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
+        nm.space = 'OBJECT' if nkind == 'OBJECT_YUP' else 'TANGENT'
+        if _uv_for(t, 'NORMAL'):
+            nm.uv_map = _uv_for(t, 'NORMAL')
+        nm.label = {'OBJECT_YUP': 'normal map (object space, Y up)', 'TANGENT_YUP': 'normal map (tangent, Y up)',
+                    'TANGENT': 'normal map (tangent)'}[nkind]
+        if nkind == 'TANGENT':
+            L.new(tn.outputs['Color'], nm.inputs['Color'])
+        else:
+            # Y up: R = X, G = up, B = depth -> Blender (R, 1-B, G)
+            sep = N.new('ShaderNodeSeparateColor'); sep.location = (-420, -350)
+            inv = N.new('ShaderNodeMath'); inv.operation = 'SUBTRACT'; inv.location = (-300, -420)
+            inv.inputs[0].default_value = 1.0
+            comb = N.new('ShaderNodeCombineColor'); comb.location = (-180, -350)
+            comb.label = 'swizzle Y-up -> Z-up'
+            L.new(tn.outputs['Color'], sep.inputs['Color'])
+            L.new(sep.outputs['Red'], comb.inputs['Red'])
+            L.new(sep.outputs['Blue'], inv.inputs[1])
+            L.new(inv.outputs[0], comb.inputs['Green'])
+            L.new(sep.outputs['Green'], comb.inputs['Blue'])
+            L.new(comb.outputs['Color'], nm.inputs['Color'])
+        if traffic:
+            # TS_RAY / TS_DIRT are scratch / dirt maps the game fades in with
+            # damage; at full strength they streak the clean body
+            nm.label = 'scratches / dirt (damage, not connected)'
+        else:
+            L.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
 
     # emissive colour (always on) + light texture (lights switched off, strength 0)
     bsdf.inputs['Emission Color'].default_value = emi
@@ -429,9 +515,14 @@ def build_preview(mat):
     # no rebuild.
     lit_img = _find_image(layers.get('TEXLIGHT'))
     mask_img = _find_image(layers.get('GLOSSLIGHT'))
-    role = light_role(mat.name)
+    # traffic corner panels: the mask itself says which light is where
+    role = light_role(mat.name) or ('FRONT' if traffic else None)
+    if re.sub(r'\.\d{3}$', '', mat.name).upper().startswith('GYRO'):
+        role = 'GYRO'
     channels = [('Red', 'tdu_brake'), ('Green', 'tdu_reverse')]
-    if role == 'FRONT':
+    if role == 'GYRO':
+        channels = [('Red', 'tdu_lightbar'), ('Green', 'tdu_lightbar'), ('Blue', 'tdu_lightbar')]
+    elif role == 'FRONT':
         channels.append(('Blue', 'tdu_headlight'))
     if (lit_img or mask_img) and role:
         def attr(name, y):
@@ -514,7 +605,7 @@ def build_preview(mat):
     # texture use the gloss map as alpha (TDU quirk: MIRROR, TS_LOGO, PAINT1
     # cut out with their black/white gloss texture)
     alpha_label = 'colour alpha'
-    if alpha_out is None and gloss_out is not None and not livery:
+    if alpha_out is None and gloss_out is not None and not livery and not traffic:
         alpha_out = gloss_out
         alpha_label = 'gloss map as alpha'
 
@@ -591,18 +682,68 @@ def build_preview(mat):
         iname = 'tdu_solid_' + mat.name
         flat = bpy.data.images.get(iname) or bpy.data.images.new(iname, 1, 1)
         flat['tdu_internal'] = True
-        flat.pixels[:] = (min(max(t.diffuse[0], 0), 1), min(max(t.diffuse[1], 0), 1),
-                          min(max(t.diffuse[2], 0), 1), 1.0)
+        fc = _traffic_colour() if traffic else t.diffuse
+        flat.pixels[:] = (min(max(fc[0], 0), 1), min(max(fc[1], 0), 1),
+                          min(max(fc[2], 0), 1), 1.0)
         color_node = N.new('ShaderNodeTexImage'); color_node.image = flat
         color_node.label = 'Solid view colour (not used for rendering)'
         color_node.location = (-750, 600)
     N.active = color_node
     for n in N:
         n.select = n is color_node
-    mat.diffuse_color = (*dif[:3], 1.0)
+    # Solid view "Material" colour: diffuse x average colour of the texture
+    vc = _traffic_colour() if traffic else dif[:3]
+    cimg = color_node.image if color_node is not None else None
+    if cimg is not None and not cimg.get('tdu_internal'):
+        avg = _average_colour(cimg)
+        if avg:
+            vc = [a * b for a, b in zip(vc, avg)]
+    mat.diffuse_color = (*vc, 1.0)
 
 
-_LABEL_KIND = (('DETAIL/COLOR: ', ('DETAIL', 'COLOR')), ('GLOSS: ', ('GLOSS',)), ('NORMAL: ', ('NORMAL',)),
+def _traffic_colour():
+    sc = bpy.context.scene
+    return tuple(sc.tdu_traffic_paint) if sc is not None and hasattr(sc, 'tdu_traffic_paint') else (0.08, 0.18, 0.45)
+
+
+def _average_colour(img):
+    """Mean RGB of an image (cached on the image)."""
+    if 'tdu_avg' in img:
+        return tuple(img['tdu_avg'])
+    try:
+        import numpy as np
+        w, h = img.size
+        if not w or not h:
+            return None
+        px = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(px)
+        avg = [float(v) for v in px.reshape(-1, 4)[:, :3].mean(0)]
+    except Exception:
+        return None
+    img['tdu_avg'] = avg
+    return tuple(avg)
+
+
+def _uv_for(t, kind):
+    """UV layer a slot reads: MATERIAL -> UV 1; DETAIL2 and, in the material
+    shaders (with MATERIAL / SHADOW slots), the atlas maps -> UV 2."""
+    traffic = traffic_layout(t)
+    if traffic:
+        return {traffic[0]: 'UVMap', traffic[1]: 'UVMap.001', 'NORMAL': 'UVMap.002',
+                # the light textures share the decal sheet's layout
+                'TEXLIGHT': 'UVMap.001', 'GLOSSLIGHT': 'UVMap.001'}.get(kind)
+    kinds = {l.kind.upper() for l in t.layers}
+    material_family = 'MATERIAL' in kinds or 'SHADOW' in kinds
+    if kind == 'MATERIAL':
+        return 'UVMap'
+    if kind == 'DETAIL2':
+        return 'UVMap.001'
+    if material_family and kind in ('DETAIL', 'NORMAL', 'GLOSS', 'SHADOW'):
+        return 'UVMap.001'
+    return None
+
+
+_LABEL_KIND = (('Paint shading: ', ('SHADOW', 'DETAIL')), ('Decals: ', ('DETAIL2', 'DETAIL')), ('MATERIAL: ', ('MATERIAL',)), ('SHADOW: ', ('SHADOW',)), ('DETAIL2: ', ('DETAIL2',)),('DETAIL/COLOR: ', ('DETAIL', 'COLOR')), ('GLOSS: ', ('GLOSS',)), ('NORMAL: ', ('NORMAL',)),
                ('Light (on state): ', ('TEXLIGHT',)), ('Glow mask: ', ('GLOSSLIGHT',)))
 
 
@@ -626,10 +767,17 @@ def _apply_wrap(t, N, L):
             u, v = b[8], b[9]
         except (ValueError, IndexError):
             continue
-        if u == v:
-            node.extension = WRAP_EXTENSION.get(u, 'REPEAT')
+        uvname = _uv_for(t, layer.kind.upper())
+        if u == v or not (u and v):
+            node.extension = WRAP_EXTENSION.get(u or v, 'REPEAT')
+            if uvname:
+                uvn = N.new('ShaderNodeUVMap'); uvn.uv_map = uvname
+                uvn.location = node.location.x - 200, node.location.y
+                L.new(uvn.outputs['UV'], node.inputs['Vector'])
             continue
         uvn = N.new('ShaderNodeUVMap'); uvn.location = node.location.x - 520, node.location.y
+        if uvname:
+            uvn.uv_map = uvname
         sep = N.new('ShaderNodeSeparateXYZ'); sep.location = node.location.x - 360, node.location.y
         comb = N.new('ShaderNodeCombineXYZ'); comb.location = node.location.x - 120, node.location.y
         comb.label = 'wrap U %s / V %s' % (WRAP_EXTENSION.get(u, '?').lower(), WRAP_EXTENSION.get(v, '?').lower())
@@ -646,6 +794,34 @@ def _apply_wrap(t, N, L):
             L.new(m.outputs[0], comb.inputs[axis])
         L.new(comb.outputs[0], node.inputs['Vector'])
         node.extension = 'EXTEND'
+
+
+def normal_map_kind(img, texname):
+    """'OBJECT_YUP', 'TANGENT_YUP' or 'TANGENT' (see build_preview)."""
+    up = (texname or '').upper()
+    if up.startswith('WS_'):
+        return 'OBJECT_YUP'
+    if up.startswith('TS_'):
+        return 'TANGENT_YUP'
+    cached = img.get('tdu_nmap')
+    if cached in ('OBJECT_YUP', 'TANGENT_YUP', 'TANGENT'):
+        return cached
+    kind = 'OBJECT_YUP'
+    try:
+        import numpy as np
+        w, h = img.size
+        a = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(a)
+        a = a.reshape(-1, 4)[::7]
+        r, g, b = a[:, 0].mean(), a[:, 1].mean(), a[:, 2].mean()
+        if b > g + 0.15 and b > r + 0.15:
+            kind = 'TANGENT'
+        elif g > b + 0.15 and g > r + 0.15:
+            kind = 'TANGENT_YUP'
+    except Exception:
+        pass
+    img['tdu_nmap'] = kind
+    return kind
 
 
 def _noncolor(img):
@@ -675,7 +851,7 @@ def shader_features(t):
         f.append('unlit colour')
     if kinds.get('REFLECTION'):
         f.append('reflection')
-    has_color = kinds.get('DETAIL') or kinds.get('COLOR')
+    has_color = colour_texture(t)
     if t.alpha_ref >= 0x20 and not has_color and kinds.get('GLOSS'):
         f.append('gloss map as alpha')
     return f
@@ -699,17 +875,49 @@ class MATERIAL_OT_tdu_rebuild(bpy.types.Operator):
 
 SHADER_NAMES = {
     '57736c1cb8573118': 'Standard',
+    '6664d63183343866': 'Traffic paint (colour set by the game)',
     'f85eae55c4df88c2': 'Normal mapped',
     'efbeadde6ba9dafc': 'Flare (unlit, additive)',
     'ee8945bc32ce78ac': 'Shadow (multiply)',
     'ff8945bc32df78ac': 'Unlit colour',
     '2a94d3318334381b': 'Plate (normal mapped)',
-    '4e5c0da09021b1ca': 'Brake disc (normal mapped)',
+    '4e5c0da09021b1ca': 'Material + normal map (disc, interior)',
+    '62f89b71727ff069': 'Material + normal map (variant)',
+    '5ce6895701359cb3': 'Material',
+    '57736c1cdddddddd': 'Standard, two layers (interior glass)',
+    '957bb57eb416ad7d': 'Unlit (screen)',
 }
-SLOT_NAMES = {'DETAIL': 'Colour', 'COLOR': 'Colour', 'DETAIL2': 'Detail 2', 'NORMAL': 'Normal map',
+def colour_texture(t):
+    """Texture that gives the base colour.  Cars: DETAIL / COLOR.  Avatar
+    shaders use other slots: bodies SKIN (DETAIL there is a tiling grain
+    map), eyes / teeth TEX, clothes the first slot (OCCLUSION, holding the
+    garment texture) with pattern layers LAYER1-3."""
+    kinds = {l.kind.upper(): l.texture for l in t.layers if l.texture}
+    for k in ('SKIN', 'TEX'):
+        if kinds.get(k):
+            return kinds[k]
+    if any(l.kind.upper().startswith('LAYER') for l in t.layers):
+        first = min(t.layers, key=lambda l: l.index)
+        if first.texture:
+            return first.texture
+    if kinds.get('DETAIL') or kinds.get('COLOR'):
+        return kinds.get('DETAIL') or kinds.get('COLOR')
+    # other avatar shaders (HAIR on eyebrows / hair / beards ...): the first
+    # textured slot that is not clearly a map of another kind
+    for l in sorted(t.layers, key=lambda l: l.index):
+        if l.texture and l.kind.upper() not in _NOT_COLOUR:
+            return l.texture
+    return None
+
+
+_NOT_COLOUR = {'NORMAL', 'GLOSS', 'REFLECTION', 'GLOSSLIGHT', 'TEXLIGHT', 'SHADOW', 'MATERIAL',
+               'DETAIL2', 'SKIN2', 'SPECULAR', 'MASK', 'BUMP'}
+
+
+SLOT_NAMES = {'DETAIL': 'Colour', 'COLOR': 'Colour', 'SKIN': 'Skin (colour)', 'SKIN2': 'Skin 2', 'TEX': 'Colour', 'DETAIL2': 'Detail 2 (UV 2)', 'NORMAL': 'Normal map',
               'GLOSS': 'Gloss / specular', 'REFLECTION': 'Reflection',
               'GLOSSLIGHT': 'Glow mask (R brake, G reverse, B head)',
-              'TEXLIGHT': 'Light (on state)', 'MATERIAL': 'Material', 'SHADOW': 'Shadow'}
+              'TEXLIGHT': 'Light (on state)', 'MATERIAL': 'Material (tiling, UV 1)', 'SHADOW': 'Shadow / AO (UV 2)'}
 REFLECTION_ITEMS = [('CUBEMAP', 'Scene, sharp', 'CUBEMAP: replaced in-game by the captured scene reflection'),
                     ('CUBEMAPB', 'Scene, blurred', 'CUBEMAPB: replaced in-game by the blurred scene reflection'),
                     ('CUBEINT', 'Interior', 'CUBEINT: static interior cubemap'),
@@ -881,33 +1089,241 @@ def draw_tdu_material(layout, mat):
 
 def _light_update(self, context):
     # mirror into ID properties: Attribute nodes (View Layer) read these
-    for key in ('tdu_headlight', 'tdu_brake', 'tdu_reverse', 'tdu_light_strength'):
+    for key in ('tdu_headlight', 'tdu_brake', 'tdu_reverse', 'tdu_lightbar', 'tdu_light_strength'):
         val = getattr(self, key + '_on' if key != 'tdu_light_strength' else key)
         self[key] = float(val)
     self.update_tag()
 
 
+def _traffic_update(self, context):
+    c = tuple(self.tdu_traffic_paint)
+    for m in bpy.data.materials:
+        if m.get('tdu_traffic'):
+            m.diffuse_color = (*c, 1.0)
+            flat = bpy.data.images.get('tdu_solid_' + m.name)
+            if flat is not None:
+                flat.pixels[:] = (*c, 1.0)
+    self.update_tag()
+
+
 def ensure_light_props(scene):
-    for key in ('tdu_headlight', 'tdu_brake', 'tdu_reverse'):
+    if 'tdu_traffic_paint' not in scene.keys():
+        scene.tdu_traffic_paint = scene.tdu_traffic_paint   # store the default
+    for key in ('tdu_headlight', 'tdu_brake', 'tdu_reverse', 'tdu_lightbar'):
         if key not in scene.keys():
             scene[key] = float(getattr(scene, key + '_on'))
     if 'tdu_light_strength' not in scene.keys():
         scene['tdu_light_strength'] = float(scene.tdu_light_strength)
 
 
-class VIEW3D_PT_tdu_lights(bpy.types.Panel):
-    bl_label = 'TDU Lights'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'TDU'
+def draw_lights(layout, sc, lightbar=False):
+    box = layout.box()
+    box.label(text='Lights', icon='LIGHT')
+    c = box.column(align=True)
+    c.prop(sc, 'tdu_headlight_on', toggle=True, icon='LIGHT_SPOT')
+    c.prop(sc, 'tdu_brake_on', toggle=True, icon='LIGHT_POINT')
+    c.prop(sc, 'tdu_reverse_on', toggle=True, icon='LIGHT_AREA')
+    if lightbar:
+        c.prop(sc, 'tdu_lightbar_on', toggle=True, icon='LIGHT_SUN')
+    box.prop(sc, 'tdu_light_strength')
 
-    def draw(self, context):
-        sc = context.scene
-        c = self.layout.column(align=True)
-        c.prop(sc, 'tdu_headlight_on', toggle=True, icon='LIGHT_SPOT')
-        c.prop(sc, 'tdu_brake_on', toggle=True, icon='LIGHT_POINT')
-        c.prop(sc, 'tdu_reverse_on', toggle=True, icon='LIGHT_AREA')
-        self.layout.prop(sc, 'tdu_light_strength')
+
+# ---------------------------------------------------------------------------
+# "Fix materials": set up a material like its vanilla traffic counterpart
+# (docs/traffic-materials.md).  Templates: traffic_templates.json, dumped
+# from vanilla Compact1 (FRL_G, GYRO from Police1).
+# ---------------------------------------------------------------------------
+
+TRAFFIC_ZONES = ('TIRES', 'HO', 'RO', 'CHASSIS', 'BODY', 'F', 'R', 'FL', 'FR', 'RL', 'RR', 'ML', 'MR',
+                 'BF', 'BR', 'BFL', 'BFR', 'BRL', 'BRR', 'DF', 'DR', 'DRL', 'DRR', 'DFL', 'DFR',
+                 'SP1', 'SP2', 'SP3', 'SP4')
+_TEMPLATES = None
+
+
+def traffic_templates():
+    global _TEMPLATES
+    if _TEMPLATES is None:
+        import json, os
+        with open(os.path.join(os.path.dirname(__file__), 'traffic_templates.json'), encoding='utf-8') as f:
+            _TEMPLATES = json.load(f)['materials']
+    return _TEMPLATES
+
+
+def base_name(n):
+    return n[:-4] if len(n) > 4 and n[-4] == '.' and n[-3:].isdigit() else n
+
+
+def _zone_guess(z):
+    """Closest real zone for a wrong one (RF -> FR, HOOD -> HO)."""
+    import difflib
+    same = [x for x in TRAFFIC_ZONES if sorted(x) == sorted(z)]
+    if same:
+        return same[0]
+    m = difflib.get_close_matches(z, TRAFFIC_ZONES, 1, 0.5)
+    return m[0] if m else None
+
+
+def traffic_role(name):
+    """(template key or None, what it is, warning or '')."""
+    n = base_name(name).upper()
+    T = traffic_templates()
+    zone = n[2:] if n.startswith('P_') else n
+    lights = {'FL': 'left headlight', 'FR': 'right headlight', 'RL': 'left tail lights', 'RR': 'right tail lights'}
+    if zone in lights:
+        return 'P_' + zone, 'paint zone %s with %s' % (zone, lights[zone]), ''
+    if n in T and n != 'TYRE':
+        what = {'P_LR': 'low LOD body (painted)', 'GLASS_LR': 'low LOD glass', 'PERSO': 'driver',
+                'SHADOW': 'shadow plane', 'D_SHADOW': 'blob shadow', 'BOTTOM': 'underside',
+                'GYRO': 'police light bar', 'BRAKE_F_01': 'brake disc', 'WLR_FR_01': 'wheel LOD',
+                'TYPE1': 'rim'}.get(n)
+        if what is None:
+            what = ('paint zone ' + zone) if n.startswith('P_') else ('breakable glass' if n.startswith('GLASS') else
+                                                                     'flare' if n.startswith('FRL_') else n)
+        warn = "D_SHADOW's texture is the car's own <CAR>_TR: set it in the slot" if n == 'D_SHADOW' else ''
+        return n, what, warn
+    if zone in TRAFFIC_ZONES:
+        key = 'P_BF' if zone.startswith('B') and zone != 'BODY' else 'P_ML'
+        return key, 'paint zone ' + zone, ''
+    if n.startswith('P_'):
+        g = _zone_guess(zone)
+        return 'P_ML', 'painted, no damage zone', '%s is not a game damage zone (gets the paint colour only)%s' % (
+            n, ', did you mean P_%s?' % g if g else '')
+    if n.startswith('GLASS'):
+        return 'GLASS_F', 'glass', '%s is not looked up: drawn as glass, does not shatter (GLASS_F / ML / MR / R do)' % n
+    if n.startswith('FRL_'):
+        return 'FRL_L', 'flare', ''
+    if 'TIRE' in n or 'TYRE' in n:
+        return 'TYRE', 'tyre', ''
+    if n.startswith(('RIM', 'TYPE', 'WHEEL')):
+        return 'TYPE1', 'rim', 'rim texture names come from Common_car (COMPACT1 ...): check the slots'
+    if 'BRAKE' in n:
+        return 'BRAKE_F_01', 'brake disc', ''
+    return None, 'free name', ''
+
+
+class _TemplateMat:
+    """tdu_formats.Material look-alike built from a template, for fill()."""
+    def __init__(self, d, name):
+        from . import tdu_formats as TF
+        self.name = name
+        self.name_raw = TF.name_bytes(name)
+        self.diffuse, self.ambient, self.specular, self.emissive = (tuple(d[k]) for k in
+                                                                  ('diffuse', 'ambient', 'specular', 'emissive'))
+        self.states = bytes.fromhex(d['states'])
+        self.alpha_ref, self.src_blend, self.dst_blend = self.states[7], self.states[8], self.states[9]
+        for k in ('shader_id', 'par_header', 'par_flags', 'lay_header', 'raw_mat', 'raw_par', 'raw_lay'):
+            setattr(self, k, bytes.fromhex(d[k]))
+        self.params = []
+        for pid, ptype, size, value in d['params']:
+            q = TF.Param()
+            q.pid, q.ptype, q.size, q.value = pid, ptype, size, tuple(value)
+            self.params.append(q)
+        self.layers = []
+        for index, kind, kind_raw, tex, tex_raw, settings in d['layers']:
+            L = TF.Layer()
+            L.index, L.kind, L.kind_raw = index, kind, bytes.fromhex(kind_raw)
+            L.texture, L.texture_raw, L.settings = tex, bytes.fromhex(tex_raw), bytes.fromhex(settings)
+            self.layers.append(L)
+
+
+def light_spelling(mats):
+    """'LGT_' when the car's materials use LGT_OF / LGT_ON / LGT_G, else 'LTG_'."""
+    for m in mats:
+        if m.tdu.is_tdu:
+            for L in m.tdu.layers:
+                if L.texture.upper().startswith('LGT_'):
+                    return 'LGT_'
+    return 'LTG_'
+
+
+def apply_traffic_template(mat, key, spelling='LTG_'):
+    from . import tdu_formats as TF
+    name = base_name(mat.name).upper()
+    tm = _TemplateMat(traffic_templates()[key], name)
+    if spelling != 'LTG_':
+        for L in tm.layers:
+            if L.texture.upper().startswith('LTG_'):
+                L.texture = spelling + L.texture[4:]
+                L.texture_raw = TF.name_bytes(L.texture)
+    fill(mat, tm, None)
+    mat.tdu.auto_preview = False
+    for q in mat.tdu.layers:                     # template names are not "original" for this material
+        q.kind_orig, q.texture_orig = '', ''
+    mat.tdu.auto_preview = True
+    build_preview(mat)
+
+
+class MATERIAL_OT_tdu_fix_traffic(bpy.types.Operator):
+    """Set materials up like their vanilla traffic counterparts, from their
+    names (P_FR = paint zone with the right headlight, GLASS_F = windscreen,
+    FRL_W = indicator flare ...)"""
+    bl_idname = 'material.tdu_fix_traffic'
+    bl_label = 'Fix materials'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    scope: bpy.props.EnumProperty(items=[('MODEL', 'Model', 'Every material of the active model (or the scene)'),
+                                         ('ACTIVE', 'Active material', 'Only the active material')], default='MODEL')
+    overwrite: BoolProperty(name='Also reset set-up materials', default=False,
+                            description='Also replace materials that already have TDU settings (e.g. imported ones)')
+
+    def execute(self, context):
+        ob = context.object
+        objs = list(context.scene.objects)
+        if ob is not None:
+            for col in bpy.data.collections:
+                if 'tdu_kind' in col and ob.name in col.all_objects:
+                    objs = list(col.all_objects)
+                    break
+        users = {}
+        for o in objs:
+            if o.type == 'MESH':
+                for sl in o.material_slots:
+                    if sl.material:
+                        users.setdefault(sl.material, set()).add(o)
+        if self.scope == 'ACTIVE':
+            mats = [ob.active_material] if ob is not None and ob.active_material else []
+        else:
+            mats = list(users)
+        spelling = light_spelling(users)
+        fixed, skipped = [], []
+        for m in mats:
+            if m.tdu.is_tdu and not (self.overwrite or self.scope == 'ACTIVE'):
+                continue
+            key, what, warn = traffic_role(m.name)
+            if key is None:
+                skipped.append(m.name)
+                continue
+            apply_traffic_template(m, key, spelling)
+            fixed.append(m.name)
+            self.report({'INFO'}, '%s: set up as %s (vanilla %s)' % (m.name, what, key))
+            if warn:
+                self.report({'WARNING'}, warn)
+            if m.tdu.shader_id == TRAFFIC_PAINT:
+                few = sorted(o.name for o in users.get(m, ()) if len(o.data.uv_layers) < 3)
+                if few:
+                    self.report({'WARNING'}, '%s: painted panels need 3 UV maps (BODY_MAP, decals, scratches); '
+                                'missing on %s' % (m.name, ', '.join(few)))
+        if skipped:
+            self.report({'WARNING'}, 'Free names, not changed (no vanilla role): ' + ', '.join(sorted(skipped)))
+        self.report({'INFO'}, 'Fixed %d material%s' % (len(fixed), '' if len(fixed) == 1 else 's')
+                    if fixed else 'Nothing to fix: every material already has TDU settings')
+        return {'FINISHED'}
+
+
+def draw_setup_hint(layout, mat):
+    """For a material without TDU settings: what its name makes it, and the fix button."""
+    key, what, warn = traffic_role(mat.name)
+    box = layout.box()
+    if key is None:
+        box.label(text='%s: no TDU settings, free name (no vanilla role)' % mat.name, icon='INFO')
+        box.label(text='Rename it (P_FR, GLASS_F, FRL_W ...) to give it a job')
+        return
+    box.label(text='%s: no TDU settings yet' % mat.name, icon='ERROR')
+    box.label(text='Name says: %s (vanilla %s)' % (what, key))
+    if warn:
+        box.label(text=warn, icon='INFO')
+    op = box.operator(MATERIAL_OT_tdu_fix_traffic.bl_idname, text='Set up like vanilla', icon='CHECKMARK')
+    op.scope = 'ACTIVE'
 
 
 class MATERIAL_PT_tdu(bpy.types.Panel):
@@ -918,9 +1334,12 @@ class MATERIAL_PT_tdu(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.material is not None and context.material.tdu.is_tdu
+        return context.material is not None
 
     def draw(self, context):
+        if not context.material.tdu.is_tdu:
+            draw_setup_hint(self.layout, context.material)
+            return
         draw_tdu_material(self.layout, context.material)
 
 
@@ -933,17 +1352,21 @@ class VIEW3D_PT_tdu_material(bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         ob = context.object
-        return ob is not None and ob.active_material is not None and ob.active_material.tdu.is_tdu
+        return ob is not None and ob.active_material is not None
 
     def draw(self, context):
         ob = context.object
         self.layout.template_list('MATERIAL_UL_matslots', '', ob, 'material_slots', ob, 'active_material_index', rows=3)
         self.layout.label(text=ob.active_material.name, icon='MATERIAL')
+        if not ob.active_material.tdu.is_tdu:
+            draw_setup_hint(self.layout, ob.active_material)
+            return
         draw_tdu_material(self.layout, ob.active_material)
 
 
 classes = (TDULayer, TDUParam, TDUMaterial, MATERIAL_OT_tdu_rebuild, MATERIAL_OT_tdu_open_texture,
-           MATERIAL_PT_tdu, VIEW3D_PT_tdu_material, VIEW3D_PT_tdu_lights)
+           MATERIAL_OT_tdu_fix_traffic,
+           MATERIAL_PT_tdu, VIEW3D_PT_tdu_material)
 
 _SCENE_PROPS = {
     'tdu_headlight_on': BoolProperty(name='Headlights', default=False, update=_light_update,
@@ -952,8 +1375,14 @@ _SCENE_PROPS = {
                                  description='Glow mask red channel'),
     'tdu_reverse_on': BoolProperty(name='Reverse lights', default=False, update=_light_update,
                                    description='Glow mask green channel'),
+    'tdu_lightbar_on': BoolProperty(name='Light bar', default=False, update=_light_update,
+                                    description='Police light bar (GYRO material, all glow mask channels)'),
     'tdu_light_strength': bpy.props.FloatProperty(name='Light strength', default=3.0, min=0.0, soft_max=20.0,
                                                   update=_light_update),
+    'tdu_traffic_paint': bpy.props.FloatVectorProperty(
+        name='Traffic paint', subtype='COLOR', size=3, min=0.0, max=1.0, default=(0.08, 0.18, 0.45),
+        update=_traffic_update,
+        description='Body colour of traffic cars (the game picks it at runtime; not stored in the bank)'),
 }
 
 

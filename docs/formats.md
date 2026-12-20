@@ -367,3 +367,33 @@ The game's maps are **Y up**: R = X, G = up, B = depth.  For Blender:
 | CUBEINTB | static interior cubemap, blurred |
 
 The textures in the common bank are generic fallbacks (Hawaii scene).
+
+
+---
+
+## 7. Other banks (non-car)
+
+Same file formats; differences found in the game's `Euro/Bnk`:
+
+- **Several models per bank**: files group by name (`MAN_BODY.3DG/.3DD/.2DM`,
+  `MAN_LOD.*` ...).  `.2DM` files without geometry (`*_MAT`, `*_COLORS`,
+  `MAT`) are extra material sets. (**confirmed**: bodies, clothes, pedestrians)
+- **Sibling PRIMs**: avatars / clothes write an empty `GEOM` (size 0x10)
+  followed by its `PRIM`s as siblings in `GEOA`. (**confirmed**)
+- **Skinned vertices**: 8-entry descriptor; slot 6 (type 17) + slot 7
+  (type 20) = 16 bytes per vertex together, stored after all other
+  streams.  Each PRIM has a `BONE` child chunk: u32 bone palette.
+  Split between weights / indices and the skeleton (`.xsb`?) **unknown**.
+- **Rims**: `.3DD` without `HIEA` (single instance). (**confirmed**)
+- **Terrain** (`Level/<island>/Area-a/Area-a-b/Sector-a-b-x-y.bnk`,
+  `Area-a-b.bnk`): `OBJA` holds `HMAP` instead of `OBJ.`; HMAP + 0x20 /
+  + 0x28 = size X / Z (384 m sector, 3072 m area = 8 x 8 sectors).  The
+  `.3DG` has one PRIM without buffers and one `DXVB` whose data starts at
+  chunk + 0x10: 257 x 257 float32 heights (row-major), 3 padding floats.
+  -100 = sea / no data.  Sector x and x+1 share their last / first column
+  exactly (**confirmed**); sectors y and y+1 match with a 128-sample shift
+  (**unexplained**), so world placement is not decoded.  `*-O` files in a
+  sector bank are normal object models; `.pmi`, `.shk`, `.prp`, `.rd`,
+  `.pen`, `.psa` (props / instances / roads?) are **unknown**.
+- Interior scenes (`Interior/*.bnk`) also hold `.anm`, `.bas`, `.cin`,
+  `.sce`, `.bin` (animations, cinematics; **not read**).
