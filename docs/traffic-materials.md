@@ -1,6 +1,6 @@
 # Traffic car materials: what each name does
 
-What the material names on traffic cars (`Euro/Bnk/Vehicules/Traffic1`)
+What the material names on traffic cars (`Euro/Bnk/Vehicules/Traffic`)
 are for, and which ones the game looks up by name.
 
 Sources:

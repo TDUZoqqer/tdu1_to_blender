@@ -1,6 +1,6 @@
-# Traffic cars (Vehicules/Traffic1)
+# Traffic cars (Vehicules/Traffic)
 
-Findings from the vanilla banks in `Euro/Bnk/Vehicules/Traffic1` (Nov 2006:
+Findings from the vanilla banks in `Euro/Bnk/Vehicules/Traffic` (Nov 2006:
 Compact1-3, Fullsize1, Limousine1, Minivan1, Pick_Up1, Police1, Pompier1,
 SUV1-6, Taxi1, Bus1, Truck1-3, TruckR1-3).  Checked in detail on Compact1
 and Police1, compared with the regular car 300_C.

@@ -53,7 +53,7 @@ File › Import › **Test Drive Unlimited (.bnk, .3dg)**
 
 ## Traffic cars
 
-Banks from `Vehicules/Traffic1` get their own **TDU Traffic** panel:
+Banks from `Vehicules/Traffic` get their own **TDU Traffic** panel:
 
 - **Paint preview**: the traffic paint shader (body shading, decals, light
   textures), with a colour picker, because the game picks a random colour.
